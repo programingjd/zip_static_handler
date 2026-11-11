@@ -47,14 +47,12 @@ impl Request<()> for RequestAdapter<'_> {
                 map.append(name, value);
             }
         });
-        if let Some(bytes) = body {
-            self.response.status_code = Some(status_code);
-            self.response.set_headers(map);
-            self.response.body(bytes);
-        } else {
-            self.response.status_code = Some(status_code);
-            self.response.set_headers(map);
-        }
+        self.response.status_code = Some(status_code);
+        self.response.set_headers(map);
+        // Even when there's no body, we have to set it to an empty body,
+        // otherwise salvo can replace it with a default (error) page
+        // without overriding our content-length header.
+        self.response.body(body.unwrap_or_default());
     }
 }
 
