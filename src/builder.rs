@@ -1,6 +1,7 @@
 use crate::errors::Result;
 use crate::handler::{Entry, Handler, HeaderSelector, HeadersAndCompression};
 use crate::http::headers::{Line, CONTENT_LENGTH, LOCATION};
+use crate::path::{percent_encode, route};
 use crate::types::DefaultHeaderSelector;
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -279,6 +280,7 @@ impl<
             if let Some((path, value)) = crate::handler::build_entry(
                 &mut cursor,
                 zip_prefix.as_str(),
+                path_prefix.as_str(),
                 entry,
                 &entries,
                 header_selector,
@@ -290,7 +292,7 @@ impl<
                     if let Some(HeadersAndCompression { mut headers, .. }) =
                         header_selector.headers_for_extension(path_without_trailing_slash, "308")
                     {
-                        let location = format!("{path_prefix}{path_without_trailing_slash}");
+                        let location = percent_encode(&route(&path_prefix, &path));
                         headers.push(Line::with_slice_value(CONTENT_LENGTH, b"0"));
                         headers.push(Line::with_owned_value(LOCATION, location.into_bytes()));
                         let entry = Entry {
@@ -302,14 +304,10 @@ impl<
                         info!(path = &path);
                         routes.insert(path, entry);
                     }
-                    let path = format!("{path_prefix}{path_without_trailing_slash}");
-                    info!(path = &path);
-                    routes.insert(path, value);
-                } else {
-                    let path = format!("{path_prefix}{path}");
-                    info!(path = &path);
-                    routes.insert(path, value);
                 }
+                let path = route(&path_prefix, &path);
+                info!(path = &path);
+                routes.insert(path, value);
             }
         }
         Ok(Handler {

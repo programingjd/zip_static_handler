@@ -43,6 +43,8 @@ async fn tcp_accept_loop(listener: TcpListener, handler: Arc<Handler>) {
                 Err(_) => return,
                 Ok(it) => it,
             };
+            // The responses are buffered, there is no need to wait before sending small packets.
+            let _ = tcp_stream.set_nodelay(true);
             let (reader, writer) = split(tcp_stream);
             let handler = handler.clone();
             tokio::spawn(async move {
@@ -53,21 +55,18 @@ async fn tcp_accept_loop(listener: TcpListener, handler: Arc<Handler>) {
     }
 }
 
-// Keep-alive header returns 60 (not configurable), and we add 5s of leeway.
-pub const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(65);
-pub const MAX_REQUEST_SIZE: u64 = 16_384;
-
 async fn request_loop(
     mut reader: impl AsyncRead + Unpin + Sized,
     mut writer: impl AsyncWrite + Unpin + Sized,
     handler: Arc<Handler>,
 ) {
     let parser = Parser::default()
-        .with_request_line_read_timeout(KEEP_ALIVE_TIMEOUT)
+        .with_idle_timeout(Duration::from_secs(60))
         .with_body_read_timeout(Duration::from_millis(200))
         .with_body_max_size(64);
     let mut reader = BufReader::new(&mut reader);
-    let mut writer = BufWriter::new(&mut writer);
+    // Big enough to send the headers and the body of most responses in one write.
+    let mut writer = BufWriter::with_capacity(65_536, &mut writer);
     let mut buffer1 = vec![];
     let mut buffer2 = vec![];
     let mut buffer3 = vec![];
@@ -118,6 +117,9 @@ async fn request_loop(
                 }
             }
         }
+        if parser.wait_for_next_request(&mut reader).await.is_err() {
+            break;
+        }
     }
 }
 
@@ -134,21 +136,20 @@ async fn handle_healthcheck<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         None
     } else {
         match parser.parse_headers(reader, buffer).await {
-            Err(Error::ReadTimeout) => None,
+            Err(Error::ReadTimeout | Error::UnexpectedEndOfFile) => None,
             Err(Error::RequestTooLarge) => {
                 Handler::write_status_line(writer, StatusCode::RequestTooLarge).await?;
                 Handler::write_headers(writer, DEFAULT_HEADERS.iter(), true).await?;
                 None
             }
-            Err(Error::BadRequest) => {
+            Err(_) => {
                 Handler::write_status_line(writer, StatusCode::BadRequest).await?;
                 Handler::write_headers(writer, DEFAULT_HEADERS.iter(), true).await?;
                 None
             }
-            Err(_) => unimplemented!(),
             Ok(_) => {
                 Handler::write_status_line(writer, StatusCode::OK).await?;
-                Handler::write_headers(writer, DEFAULT_HEADERS.iter(), true).await?;
+                Handler::write_headers(writer, DEFAULT_HEADERS.iter(), false).await?;
                 Some(())
             }
         }

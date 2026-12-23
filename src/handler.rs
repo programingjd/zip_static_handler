@@ -6,7 +6,7 @@ use crate::http::headers::{
 use crate::http::method;
 use crate::http::request::Request;
 use crate::http::response::StatusCode;
-use crate::path::{extension, filename, path};
+use crate::path::{extension, filename, path, percent_decode, route};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -20,8 +20,9 @@ pub struct Handler {
 }
 
 impl Handler {
+    /// Returns the entry for the path of a request (percent-encoded, without the query).
     pub fn entry(&self, path: &str) -> Option<&Entry> {
-        self.paths.get(path)
+        self.paths.get(percent_decode(path).as_ref())
     }
     pub fn handle<Resp, Req: Request<Resp>>(&self, request: Req) -> Resp {
         if let Some(value) = request.first_header_value(CONTENT_LENGTH)
@@ -43,11 +44,11 @@ impl Handler {
         let path = String::from_utf8_lossy(request.path());
         if let Some(file) = self.entry(path.as_ref()) {
             let headers = &file.headers;
-            if file.etag.is_some() {
-                let etag = file.etag.as_ref().map(|it| it.as_bytes());
-                let none_match = request.first_header_value(IF_NONE_MATCH);
-                let if_match = request.first_header_value(IF_MATCH);
-                if none_match.is_some() && none_match == etag {
+            if let Some(ref etag) = file.etag {
+                if request
+                    .first_header_value(IF_NONE_MATCH)
+                    .is_some_and(|it| matches_weak(it, etag))
+                {
                     request.response(
                         StatusCode::NotModified,
                         headers
@@ -55,7 +56,10 @@ impl Handler {
                             .filter(|&line| !matches!(line.key, CONTENT_LENGTH | CONTENT_ENCODING)),
                         None,
                     )
-                } else if if_match.is_some() && if_match != etag {
+                } else if request
+                    .first_header_value(IF_MATCH)
+                    .is_some_and(|it| !matches_strong(it, etag))
+                {
                     request.response(
                         StatusCode::PreconditionFailed,
                         headers
@@ -89,9 +93,29 @@ impl Handler {
     }
 }
 
+/// If-None-Match comparison: proxies that transform the content make the etag weak (`W/"..."`).
+pub(crate) fn matches_weak(header: &[u8], etag: &str) -> bool {
+    any_etag(header, |it| {
+        it.strip_prefix(b"W/").unwrap_or(it) == etag.as_bytes()
+    })
+}
+
+/// If-Match comparison: a weak etag never matches.
+pub(crate) fn matches_strong(header: &[u8], etag: &str) -> bool {
+    any_etag(header, |it| it == etag.as_bytes())
+}
+
+fn any_etag(header: &[u8], matches: impl Fn(&[u8]) -> bool) -> bool {
+    header
+        .split(|&b| b == b',')
+        .map(|it| it.trim_ascii())
+        .any(|it| it == b"*" || matches(it))
+}
+
 pub struct Entry {
     pub headers: Vec<Line>,
     pub content: Option<Bytes>,
+    /// Value of the etag header, including the quotes.
     pub etag: Option<String>,
 }
 
@@ -113,6 +137,7 @@ pub struct HeadersAndCompression {
 pub(crate) fn build_entry(
     cursor: &mut Cursor<&[u8]>,
     zip_prefix: &str,
+    path_prefix: &str,
     entry: &ZipCDEntry,
     entries: &[ZipCDEntry],
     header_selector: &dyn HeaderSelector,
@@ -143,9 +168,9 @@ pub(crate) fn build_entry(
         let path = path(zip_prefix, &name);
         debug!(unprefixed_path = path);
         let zip_file_header = ZipLocalFileHeader::from_central_directory(cursor, entry)?;
-        let crc32 = zip_file_header.crc32;
+        let crc32 = entry.crc32;
         let etag = if headers.iter().any(|it| it.key == CACHE_CONTROL) {
-            let etag = format!("{crc32:x}");
+            let etag = format!("\"{crc32:x}\"");
             trace!(etag = etag.as_str());
             headers.push(Line::with_owned_value(ETAG, etag.as_bytes().to_vec()));
             Some(etag)
@@ -159,7 +184,7 @@ pub(crate) fn build_entry(
                 if entry.file_name_raw == compressed_name_raw {
                     let zip_file_header =
                         ZipLocalFileHeader::from_central_directory(cursor, entry).ok()?;
-                    let decompressed = decompress_entry(zip_file_header).ok()?;
+                    let decompressed = decompress_entry(zip_file_header, entry.crc32).ok()?;
                     if let Some(uncompressed_crc32) =
                         brotli_decompressed_crc32(decompressed.as_ref())
                     {
@@ -176,22 +201,28 @@ pub(crate) fn build_entry(
                 }
             }) {
                 entry
-            } else if let Some(entry) = previous.and_then(|it| {
+            } else if let Some(content) = previous.and_then(|it| {
                 it.paths
-                    .get(&compressed_name)
-                    .filter(|&entry| entry.etag == etag)
+                    .get(&route(path_prefix, &path))
+                    .filter(|&entry| {
+                        entry.etag.is_some()
+                            && entry.etag == etag
+                            && entry.headers.iter().any(|it| it.key == CONTENT_ENCODING)
+                    })
+                    .and_then(|entry| entry.content.clone())
             }) {
-                entry.content.clone().unwrap()
+                trace!("{path} is unchanged", path = path);
+                content
             } else {
                 debug!("brotli {path}", path = path);
                 let compressed_size = zip_file_header.compressed_size as usize;
                 Bytes::from(compress_brotli(
-                    decompress_entry(zip_file_header)?.as_ref(),
+                    decompress_entry(zip_file_header, crc32)?.as_ref(),
                     compressed_size,
                 ))
             }
         } else {
-            decompress_entry(zip_file_header)?
+            decompress_entry(zip_file_header, crc32)?
         });
         if let Some(content) = content {
             if redirection {
@@ -239,6 +270,7 @@ mod tests {
     use super::*;
     use crate::github::zip_download_commit_url;
     use crate::http::headers::CONTENT_TYPE;
+    use crate::test_zip::zip;
     use reqwest::blocking::Client;
     use test_tracing::test;
 
@@ -522,5 +554,169 @@ mod tests {
                 .as_ref(),
             b"/test/about"
         );
+    }
+
+    fn header<'a>(entry: &'a Entry, key: &[u8]) -> Option<&'a [u8]> {
+        entry
+            .headers
+            .iter()
+            .find(|it| it.key == key)
+            .map(|it| it.value.as_ref())
+    }
+
+    #[test]
+    fn diff() {
+        let files = |css| {
+            zip(&[
+                ("site/index.html", b"index"),
+                ("site/about.html", b"about"),
+                ("site/style.css", css),
+                ("site/a.png", b"png"),
+            ])
+        };
+        for prefix in ["", "prefix"] {
+            let build = |css, previous: &Handler| {
+                Handler::builder()
+                    .with_zip_prefix("site/")
+                    .with_root_prefix(prefix)
+                    .with_zip(files(css))
+                    .with_diff(previous)
+                    .try_build()
+                    .unwrap()
+            };
+            let empty = Handler::builder().with_zip(zip(&[])).try_build().unwrap();
+            let first = build(b"a{}", &empty);
+            let second = build(b"b{}", &first);
+            assert_eq!(first.paths.len(), second.paths.len());
+            let mut compressible = 0;
+            for (path, entry) in &second.paths {
+                let previous = &first.paths[path];
+                if header(entry, CONTENT_ENCODING).is_none() {
+                    continue;
+                }
+                compressible += 1;
+                let (content, previous_content) = (
+                    entry.content.as_ref().unwrap(),
+                    previous.content.as_ref().unwrap(),
+                );
+                if path.ends_with("style.css") {
+                    assert_ne!(entry.etag, previous.etag);
+                    assert_ne!(content, previous_content);
+                } else {
+                    // Shared, not compressed again
+                    assert_eq!(content.as_ptr(), previous_content.as_ptr(), "{path}");
+                }
+            }
+            assert_eq!(compressible, 3);
+        }
+    }
+
+    #[test]
+    fn diff_not_compressed_before() {
+        struct Uncompressed;
+        impl HeaderSelector for Uncompressed {
+            fn headers_for_extension(
+                &self,
+                filename: &str,
+                extension: &str,
+            ) -> Option<HeadersAndCompression> {
+                crate::types::headers_for_type(filename, extension).map(|it| {
+                    HeadersAndCompression {
+                        compressible: false,
+                        ..it
+                    }
+                })
+            }
+            fn error_headers(&self) -> &'static [Line] {
+                &[]
+            }
+        }
+        let zip = zip(&[("a.txt", b"text")]);
+        let previous = Handler::builder()
+            .with_custom_header_selector(&Uncompressed)
+            .with_zip(zip.as_slice())
+            .try_build()
+            .unwrap();
+        assert_eq!(
+            previous.paths["/a.txt"].content.as_deref(),
+            Some(&b"text"[..])
+        );
+        let handler = Handler::builder()
+            .with_zip(zip.as_slice())
+            .with_diff(&previous)
+            .try_build()
+            .unwrap();
+        assert_ne!(
+            handler.paths["/a.txt"].content.as_deref(),
+            Some(&b"text"[..])
+        );
+    }
+
+    #[test]
+    fn corrupted() {
+        for deflate in [false, true] {
+            for name in ["a.png", "a.txt"] {
+                let build = |zip| Handler::builder().with_zip(zip).try_build().map(|_| ());
+                let zip = crate::test_zip::zip_with_method(&[(name, b"content")], deflate);
+                assert!(build(zip.clone()).is_ok());
+                let position = zip.windows(7).position(|it| it == b"content").unwrap();
+                let mut bad = zip.clone();
+                bad[position] ^= 1;
+                assert!(build(bad).is_err());
+                if deflate {
+                    // Invalid block type
+                    let mut bad = zip;
+                    bad[position - 5] = 0xff;
+                    assert!(build(bad).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encoded_paths() {
+        let handler = Handler::builder()
+            .with_zip(zip(&[
+                ("Dry Brush.zip", b"zip"),
+                ("caf\u{e9}.html", b"html"),
+            ]))
+            .try_build()
+            .unwrap();
+        assert!(handler.entry("/Dry%20Brush.zip").is_some());
+        assert!(handler.entry("/caf%C3%A9").is_some());
+        assert_eq!(
+            header(handler.entry("/caf%c3%a9/").unwrap(), LOCATION),
+            Some(b"/caf%C3%A9".as_slice())
+        );
+        assert!(handler.entry("/Dry%2").is_none());
+    }
+
+    #[test]
+    fn etags() {
+        let etag = "\"8c829100\"";
+        for header in [
+            "\"8c829100\"",
+            "W/\"8c829100\"",
+            "\"a\", W/\"8c829100\"",
+            "\"8c829100\",\"a\"",
+            "*",
+        ] {
+            assert!(matches_weak(header.as_bytes(), etag), "{header}");
+        }
+        for header in ["", "8c829100", "\"8c82910\"", "W/", "\"a\", \"b\""] {
+            assert!(!matches_weak(header.as_bytes(), etag), "{header}");
+        }
+        assert!(matches_strong(b"\"a\", \"8c829100\"", etag));
+        assert!(matches_strong(b"*", etag));
+        assert!(!matches_strong(b"W/\"8c829100\"", etag));
+
+        let handler = Handler::builder()
+            .with_zip(zip(&[("a.txt", b"text")]))
+            .try_build()
+            .unwrap();
+        let entry = handler.entry("/a.txt").unwrap();
+        let etag = format!("\"{:x}\"", crc32fast::hash(b"text"));
+        assert_eq!(header(entry, ETAG), Some(etag.as_bytes()));
+        assert_eq!(entry.etag, Some(etag));
     }
 }

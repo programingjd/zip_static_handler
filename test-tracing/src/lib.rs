@@ -25,6 +25,7 @@ fn try_test(attr: TokenStream, input: ItemFn) -> syn::Result<Tokens> {
         vis,
         sig,
         block,
+        ..
     } = input;
 
     let init_tracing = quote! {

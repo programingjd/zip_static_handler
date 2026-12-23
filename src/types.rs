@@ -12,7 +12,7 @@ pub static DEFAULT_HEADERS: LazyLock<Vec<Line>> = LazyLock::new(|| {
         (X_FRAME_OPTIONS, b"DENY".as_slice()).into(),
         (X_XSS_PROTECTION, b"1; mode=block".as_slice()).into(),
         (CORP, b"same-site".as_slice()).into(),
-        (COEP, b"crendentialless".as_slice()).into(),
+        (COEP, b"credentialless".as_slice()).into(),
         (COOP, b"same-origin".as_slice()).into(),
         (CSP,
          b"\

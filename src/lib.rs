@@ -29,4 +29,7 @@ pub mod salvo;
 pub mod min_http11;
 
 #[cfg(test)]
+mod test_zip;
+
+#[cfg(test)]
 pub(crate) static INIT: std::sync::Once = std::sync::Once::new();
